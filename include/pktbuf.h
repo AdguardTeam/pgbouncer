@@ -22,6 +22,8 @@
 
 #include "common/protocol.h"
 
+struct SBuf;
+
 typedef struct PktBuf PktBuf;
 struct PktBuf {
 	uint8_t *buf;
@@ -32,10 +34,12 @@ struct PktBuf {
 	int send_pos;
 	struct event *ev;
 	PgSocket *queued_dst;
+	struct PktBuf *next_queued;
 
 	bool failed : 1;
 	bool sending : 1;
 	bool fixed_buf : 1;
+	bool sensitive : 1;
 };
 
 /*
@@ -48,6 +52,7 @@ void pktbuf_free(PktBuf *buf);
 
 void pktbuf_reset(struct PktBuf *pkt);
 struct PktBuf *pktbuf_temp(void);
+void pktbuf_cancel_queued(struct SBuf *sbuf);
 
 
 /*

@@ -149,6 +149,41 @@ static bool set_param_value(char **old_value, const char *new_value)
 	return true;
 }
 
+static bool check_database_auth_conflicts(const char *name, const char *connstr)
+{
+	char *tmp;
+	char *p, *key, *val;
+	bool has_oauth = false;
+	bool has_password = false;
+
+	tmp = strdup(connstr);
+	if (tmp == NULL) {
+		log_error("out of memory");
+		return false;
+	}
+
+	p = tmp;
+	while (*p) {
+		p = cstr_get_pair(p, &key, &val);
+		if (p == NULL)
+			break;	/* the caller reports the syntax error */
+		if (!key[0])
+			break;
+		if (strcmp(key, "oauth_token_file") == 0)
+			has_oauth = true;
+		else if (strcmp(key, "password") == 0 && val[0] != '\0')
+			has_password = true;
+	}
+	free(tmp);
+
+	if (has_oauth && has_password) {
+		log_error("oauth_token_file and password cannot be used together for database \"%s\"",
+			  name ? name : "*");
+		return false;
+	}
+	return true;
+}
+
 static bool set_autodb(const char *connstr)
 {
 	char *tmp = strdup(connstr);
@@ -280,12 +315,16 @@ bool parse_database(void *base, const char *name, const char *connstr)
 	char *connect_query = NULL;
 	char *appname = NULL;
 	char *auth_query = NULL;
+	char *oauth_token_file = NULL;
 
 	cv.value_p = &pool_mode;
 	cv.extra = (const void *)pool_mode_map;
 
 	load_balance_hosts_lookup.value_p = &load_balance_hosts;
 	load_balance_hosts_lookup.extra = (const void *)load_balance_hosts_map;
+
+	if (!check_database_auth_conflicts(name, connstr))
+		return false;
 
 	if (!check_reserved_database(name)) {
 		log_error("database name \"%s\" is reserved", name);
@@ -373,12 +412,20 @@ bool parse_database(void *base, const char *name, const char *connstr)
 			appname = val;
 		} else if (strcmp("auth_query", key) == 0) {
 			auth_query = val;
+		} else if (strcmp("oauth_token_file", key) == 0) {
+			if (!set_param_value(&oauth_token_file, val))
+				goto fail;
 		} else {
 			log_error("unrecognized connection parameter: %s", key);
 			goto fail;
 		}
 	}
 
+	/*
+	 * OAuth and password authentication are mutually exclusive.  The check
+	 * runs before the autodb early return, so a "*" entry is validated at
+	 * config load time too.
+	 */
 	db = add_database(name);
 	if (!db) {
 		log_error("cannot create database, no memory?");
@@ -412,6 +459,8 @@ bool parse_database(void *base, const char *name, const char *connstr)
 			changed = true;
 		} else if (!strcmpeq(db->auth_query, auth_query)) {
 			changed = true;
+		} else if (!strcmpeq(db->oauth_token_file, oauth_token_file)) {
+			changed = true;
 		} else if (load_balance_hosts != db->load_balance_hosts) {
 			changed = true;
 		}
@@ -444,6 +493,11 @@ bool parse_database(void *base, const char *name, const char *connstr)
 
 	if (!set_param_value(&db->auth_query, auth_query))
 		goto fail;
+
+	if (!set_param_value(&db->oauth_token_file, oauth_token_file))
+		goto fail;
+	free(oauth_token_file);
+	oauth_token_file = NULL;
 
 	if (db->startup_params) {
 		msg = db->startup_params;
@@ -505,6 +559,7 @@ fail:
 	free(tmp_connstr);
 	free(host);
 	free(connect_query);
+	free(oauth_token_file);
 	return false;
 }
 

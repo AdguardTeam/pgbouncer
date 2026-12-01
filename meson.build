@@ -562,6 +562,7 @@ pgbouncer_sources = files(
   'src/main.c',
   'src/messages.c',
   'src/objects.c',
+  'src/oauth.c',
   'src/pam.c',
   'src/pktbuf.c',
   'src/pooler.c',
