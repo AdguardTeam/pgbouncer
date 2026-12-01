@@ -100,12 +100,31 @@ void kill_pool_logins(PgPool *pool, const char *sqlstate, const char *msg)
 const char * kill_pool_logins_server_error(PgPool *pool, PktHdr *errpkt)
 {
 	const char *level, *sqlstate, *msg;
+	const char *safe_msg;
+	const char *client_sqlstate;
 
 	parse_server_error(errpkt, &level, &msg, &sqlstate);
-	if (level != NULL && msg != NULL)
+	client_sqlstate = sqlstate;
+
+	/*
+	 * A backend that rejects an OAuth token controls the ErrorResponse text.
+	 * Do not copy that text into the PgBouncer log or send it to frontend
+	 * clients: it can contain the bearer token.  The backend's own log has
+	 * the detailed message.
+	 */
+	if (pool->db->oauth_token_file != NULL) {
+		log_warning("server login failed during OAuth authentication");
+		safe_msg = "server login failed: OAuth authentication failed";
+		client_sqlstate = NULL;
+		msg = safe_msg;
+	} else if (level != NULL && msg != NULL) {
 		log_warning("server login failed: %s %s", level, msg);
-	else
+		safe_msg = msg;
+	} else {
 		log_warning("server login failed");
+		safe_msg = "server login failed";
+		msg = safe_msg;
+	}
 
 	/*
 	 * Kill all waiting clients unless it's a temporary error, such as
@@ -113,9 +132,9 @@ const char * kill_pool_logins_server_error(PgPool *pool, PktHdr *errpkt)
 	 */
 	if (sqlstate == NULL || strcmp(sqlstate, ERRCODE_CANNOT_CONNECT_NOW) != 0) {
 		log_noise("kill_pool_logins_server_error: sqlstate: %s", sqlstate ? sqlstate : "NULL");
-		kill_pool_logins(pool, sqlstate, msg);
+		kill_pool_logins(pool, client_sqlstate, msg);
 	}
-	return msg;
+	return safe_msg;
 }
 
 /* process packets on server auth phase */

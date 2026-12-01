@@ -279,6 +279,8 @@ bool sbuf_use_callback_once(SBuf *sbuf, short ev, event_callback_fn user_cb)
 /* socket cleanup & close: keeps .handler and .arg values */
 bool sbuf_close(SBuf *sbuf)
 {
+	pktbuf_cancel_queued(sbuf);
+
 	if (sbuf->wait_type) {
 		Assert(sbuf->sock);
 		/* event_del() acts funny occasionally, debug it */

@@ -14,6 +14,7 @@ pgbouncer_SOURCES = \
 	src/messages.c \
 	src/main.c \
 	src/objects.c \
+	src/oauth.c \
 	src/pam.c \
 	src/pktbuf.c \
 	src/pooler.c \
@@ -48,6 +49,7 @@ pgbouncer_SOURCES = \
 	include/loader.h \
 	include/messages.h \
 	include/objects.h \
+	include/oauth.h \
 	include/pam.h \
 	include/pktbuf.h \
 	include/pooler.h \

@@ -39,6 +39,8 @@ static void pktbuf_free_internal(PktBuf *buf)
 		return;
 
 	log_debug("pktbuf_free(%p)", buf);
+	if (buf->sensitive && buf->buf)
+		explicit_bzero(buf->buf, buf->buf_len);
 	free(buf->buf);
 	free(buf->ev);
 	free(buf);
@@ -87,6 +89,7 @@ void pktbuf_reset(struct PktBuf *pkt)
 	pkt->pktlen_pos = 0;
 	pkt->send_pos = 0;
 	pkt->sending = false;
+	pkt->sensitive = false;
 }
 
 void pktbuf_static(PktBuf *buf, uint8_t *data, int len)
@@ -128,16 +131,21 @@ bool pktbuf_send_immediate(PktBuf *buf, PgSocket *sk)
 	return res == amount;
 }
 
-static void pktbuf_send_func(evutil_socket_t fd, short flags, void *arg)
+static bool pktbuf_send_func(PktBuf *buf, SBuf *sbuf, evutil_socket_t fd);
+static void pktbuf_send_event_cb(evutil_socket_t fd, short flags, void *arg);
+
+static bool pktbuf_send_func(PktBuf *buf, SBuf *sbuf, evutil_socket_t fd)
 {
-	PktBuf *buf = arg;
-	SBuf *sbuf = &buf->queued_dst->sbuf;
 	int amount, res;
 
-	log_debug("pktbuf_send_func(%" PRId64 ", %d, %p)", (int64_t)fd, (int)flags, buf);
+	log_debug("pktbuf_send_func(%" PRId64 ", %p)", (int64_t)fd, buf);
 
-	if (buf->failed)
-		return;
+	if (buf->failed) {
+		if (sbuf->queued_send == buf)
+			sbuf->queued_send = NULL;
+		pktbuf_free(buf);
+		return false;
+	}
 
 	amount = buf->write_pos - buf->send_pos;
 	res = sbuf_op_send(sbuf, buf->buf + buf->send_pos, amount);
@@ -146,22 +154,37 @@ static void pktbuf_send_func(evutil_socket_t fd, short flags, void *arg)
 			res = 0;
 		} else {
 			log_error("pktbuf_send_func: %s", strerror(errno));
+			if (sbuf->queued_send == buf)
+				sbuf->queued_send = NULL;
 			pktbuf_free(buf);
-			return;
+			return false;
 		}
 	}
 	buf->send_pos += res;
 
 	if (buf->send_pos < buf->write_pos) {
-		event_assign(buf->ev, pgb_event_base, fd, EV_WRITE, pktbuf_send_func, buf);
+		event_assign(buf->ev, pgb_event_base, fd, EV_WRITE, pktbuf_send_event_cb, buf);
 		res = event_add(buf->ev, NULL);
 		if (res < 0) {
 			log_error("pktbuf_send_func: %s", strerror(errno));
+			if (sbuf->queued_send == buf)
+				sbuf->queued_send = NULL;
 			pktbuf_free(buf);
+			return false;
 		}
 	} else {
+		if (sbuf->queued_send == buf)
+			sbuf->queued_send = NULL;
 		pktbuf_free(buf);
 	}
+	return true;
+}
+
+static void pktbuf_send_event_cb(evutil_socket_t fd, short flags, void *arg)
+{
+	PktBuf *buf = arg;
+
+	pktbuf_send_func(buf, &buf->queued_dst->sbuf, fd);
 }
 
 bool pktbuf_send_queued(PktBuf *buf, PgSocket *sk)
@@ -169,15 +192,38 @@ bool pktbuf_send_queued(PktBuf *buf, PgSocket *sk)
 	Assert(!buf->sending);
 	Assert(!buf->fixed_buf);
 
+	if (sk->sbuf.queued_send != NULL) {
+		log_error("pktbuf_send_queued: a packet is already queued on this socket");
+		pktbuf_free(buf);
+		return false;
+	}
+
 	if (buf->failed) {
 		pktbuf_free(buf);
 		return send_pooler_error(sk, true, NULL, false, "result prepare failed");
 	} else {
 		buf->sending = true;
 		buf->queued_dst = sk;
-		pktbuf_send_func(sk->sbuf.sock, EV_WRITE, buf);
-		return true;
+		sk->sbuf.queued_send = buf;
+		return pktbuf_send_func(buf, &sk->sbuf, sk->sbuf.sock);
 	}
+}
+
+/*
+ * Cancel and release an in-flight queued packet.  sbuf_close() calls this
+ * before it closes the socket, so a connection that fails during the send
+ * cannot leak a buffer that still contains credentials.
+ */
+void pktbuf_cancel_queued(SBuf *sbuf)
+{
+	PktBuf *buf = sbuf->queued_send;
+
+	if (buf == NULL)
+		return;
+
+	sbuf->queued_send = NULL;
+	event_del(buf->ev);
+	pktbuf_free(buf);
 }
 
 static void make_room(PktBuf *buf, int len)
@@ -224,12 +270,25 @@ static void make_room(PktBuf *buf, int len)
 
 	log_debug("make_room(%p, %d): realloc newlen=%" PRId64,
 		  buf, len, newlen);
-	ptr = realloc(buf->buf, newlen);
-	if (!ptr) {
-		buf->failed = true;
+	if (buf->sensitive) {
+		ptr = malloc(newlen);
+		if (!ptr) {
+			buf->failed = true;
+		} else {
+			memcpy(ptr, buf->buf, buf->write_pos);
+			explicit_bzero(buf->buf, buf->buf_len);
+			free(buf->buf);
+			buf->buf = ptr;
+			buf->buf_len = newlen;
+		}
 	} else {
-		buf->buf = ptr;
-		buf->buf_len = newlen;
+		ptr = realloc(buf->buf, newlen);
+		if (!ptr) {
+			buf->failed = true;
+		} else {
+			buf->buf = ptr;
+			buf->buf_len = newlen;
+		}
 	}
 }
 

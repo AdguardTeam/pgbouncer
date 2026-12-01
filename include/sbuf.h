@@ -93,6 +93,7 @@ struct SBuf {
 	const SBufIO *ops;	/* normal vs. TLS */
 	struct tls *tls;	/* TLS context */
 	const char *tls_host;	/* target hostname */
+	struct PktBuf *queued_send;	/* in-flight dynamic packet, if any */
 };
 
 #define sbuf_socket(sbuf) ((sbuf)->sock)

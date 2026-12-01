@@ -624,6 +624,7 @@ struct PgDatabase {
 	PgCredentials *forced_user_credentials;	/* if not NULL, the user/psw is forced */
 	PgCredentials *auth_user_credentials;	/* if not NULL, users not in userlist.txt will be looked up on the server */
 	char *auth_query;	/* if not NULL, will be used to fetch password from database. */
+	char *oauth_token_file;	/* if not NULL, use OAUTHBEARER with the token from this file */
 
 	/*
 	 * run-time state
@@ -678,6 +679,17 @@ enum ReplicationType {
 	REPLICATION_LOGICAL,
 	REPLICATION_PHYSICAL,
 };
+
+/*
+ * SASL mechanism and exchange state for the current backend authentication.
+ * The SCRAM exchange keeps its own more detailed state in scram_state.
+ */
+typedef enum ServerSaslState {
+	SERVER_SASL_NONE = 0,
+	SERVER_SASL_SCRAM_SHA_256,
+	SERVER_SASL_OAUTHBEARER,
+	SERVER_SASL_OAUTHBEARER_ERROR,
+} ServerSaslState;
 
 extern const char *replication_type_parameters[3];
 
@@ -782,6 +794,8 @@ struct PgSocket {
 		uint8_t StoredKey[32];
 		uint8_t ServerKey[32];
 	} scram_state;
+
+	ServerSaslState server_sasl_state;	/* server: backend SASL exchange state */
 #ifdef HAVE_LDAP
 	char ldap_options[MAX_LDAP_CONFIG];
 #endif
@@ -929,6 +943,7 @@ extern char *cf_server_tls_cert_file;
 extern char *cf_server_tls_key_file;
 extern char *cf_server_tls_ciphers;
 extern char *cf_server_tls13_ciphers;
+extern int cf_server_oauth_allow_cleartext;
 
 extern int cf_max_prepared_statements;
 
