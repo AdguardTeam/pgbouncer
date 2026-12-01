@@ -594,6 +594,22 @@ authentication is configured via `auth_hba_file`.)  Example:
 
     auth_ldap_options = ldapurl="ldap://127.0.0.1:12345/dc=example,dc=net?uid?sub"
 
+### server_oauth_allow_cleartext
+
+Allow PgBouncer to send an OAuth bearer token over an unencrypted
+server connection.  By default, a database that uses
+`oauth_token_file` fails to authenticate when the negotiated server
+connection is not encrypted.  A connection that started with an SSL
+request but received `N` from the server counts as unencrypted.
+
+Set this to 1 only on a trusted network.  A bearer token is a password
+equivalent, and anyone who can read it can use it until it expires.
+
+The setting applies to new server authentication attempts.  It does not
+close server connections that are already authenticated.
+
+Default: 0
+
 ## Log settings
 
 ### syslog
@@ -1348,6 +1364,41 @@ user name, meaning that there will be one pool per user.
 If no password is specified here, the password from the `auth_file` will
 be used for the user specified above. Dynamic forms of password discovery
 such as `auth_query` are not currently supported.
+
+`password` and `oauth_token_file` cannot be used together.
+
+### oauth_token_file
+
+Read a bearer token from this file and use it to authenticate to the
+server with the SASL OAUTHBEARER mechanism. This selects OAuth
+authentication for this database. The server must be PostgreSQL 18 or
+later and must advertise OAUTHBEARER.
+
+PgBouncer reads the file for every new server connection, so a token
+rotation does not require a reload or restart. The file contains one
+token and an optional trailing newline. The token must use the RFC 6750
+bearer token alphabet: `A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, `+` and
+`/`, with optional trailing `=` padding. It must not be larger than
+65497 bytes. The read is synchronous and bounded, like other
+configuration file reads; keep the file on a local filesystem. See
+<https://www.pgbouncer.org/oauth.html> for the protocol, rotation, TLS
+and security details.
+
+The file is read as the PgBouncer user. If the token is missing or
+invalid, new server connections fail and the pool retries after
+`server_login_retry`.
+
+`oauth_token_file` cannot be combined with `password`. A forced `user=`
+is allowed, and PgBouncer uses the token instead of a password for that
+user.
+
+If `auth_user` or `auth_query` is used and `auth_dbname` is not set, the
+authentication query runs on this database, and its server connection
+also uses `oauth_token_file` with the `auth_user` identity. The token
+must then also authenticate as `auth_user`, or `auth_dbname` must point
+to a database that uses password authentication.
+
+Default: not set
 
 ### auth_user
 

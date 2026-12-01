@@ -39,6 +39,8 @@ static void pktbuf_free_internal(PktBuf *buf)
 		return;
 
 	log_debug("pktbuf_free(%p)", buf);
+	if (buf->sensitive && buf->buf)
+		explicit_bzero(buf->buf, buf->buf_len);
 	free(buf->buf);
 	free(buf->ev);
 	free(buf);
@@ -87,6 +89,8 @@ void pktbuf_reset(struct PktBuf *pkt)
 	pkt->pktlen_pos = 0;
 	pkt->send_pos = 0;
 	pkt->sending = false;
+	pkt->sensitive = false;
+	pkt->next_queued = NULL;
 }
 
 void pktbuf_static(PktBuf *buf, uint8_t *data, int len)
@@ -128,40 +132,65 @@ bool pktbuf_send_immediate(PktBuf *buf, PgSocket *sk)
 	return res == amount;
 }
 
-static void pktbuf_send_func(evutil_socket_t fd, short flags, void *arg)
+static bool pktbuf_send_func(PktBuf *buf, SBuf *sbuf, evutil_socket_t fd);
+static void pktbuf_send_event_cb(evutil_socket_t fd, short flags, void *arg);
+
+static bool pktbuf_send_func(PktBuf *buf, SBuf *sbuf, evutil_socket_t fd)
 {
-	PktBuf *buf = arg;
-	SBuf *sbuf = &buf->queued_dst->sbuf;
 	int amount, res;
 
-	log_debug("pktbuf_send_func(%" PRId64 ", %d, %p)", (int64_t)fd, (int)flags, buf);
+	for (;;) {
+		if (sbuf->queued_send != buf)
+			return false;
 
-	if (buf->failed)
-		return;
+		log_debug("pktbuf_send_func(%" PRId64 ", %p)", (int64_t)fd, buf);
 
-	amount = buf->write_pos - buf->send_pos;
-	res = sbuf_op_send(sbuf, buf->buf + buf->send_pos, amount);
-	if (res < 0) {
-		if (errno == EAGAIN) {
-			res = 0;
-		} else {
-			log_error("pktbuf_send_func: %s", strerror(errno));
-			pktbuf_free(buf);
-			return;
+		if (buf->failed) {
+			pktbuf_cancel_queued(sbuf);
+			return false;
 		}
-	}
-	buf->send_pos += res;
 
-	if (buf->send_pos < buf->write_pos) {
-		event_assign(buf->ev, pgb_event_base, fd, EV_WRITE, pktbuf_send_func, buf);
-		res = event_add(buf->ev, NULL);
+		amount = buf->write_pos - buf->send_pos;
+		res = sbuf_op_send(sbuf, buf->buf + buf->send_pos, amount);
 		if (res < 0) {
-			log_error("pktbuf_send_func: %s", strerror(errno));
-			pktbuf_free(buf);
+			if (errno == EAGAIN) {
+				res = 0;
+			} else {
+				log_error("pktbuf_send_func: %s", strerror(errno));
+				pktbuf_cancel_queued(sbuf);
+				return false;
+			}
 		}
-	} else {
+		buf->send_pos += res;
+
+		if (buf->send_pos < buf->write_pos) {
+			event_assign(buf->ev, pgb_event_base, fd, EV_WRITE, pktbuf_send_event_cb, buf);
+			res = event_add(buf->ev, NULL);
+			if (res < 0) {
+				log_error("pktbuf_send_func: %s", strerror(errno));
+				pktbuf_cancel_queued(sbuf);
+				return false;
+			}
+			return true;
+		}
+
+		/* This packet is complete.  Start the next queued packet. */
+		sbuf->queued_send = buf->next_queued;
+		if (sbuf->queued_send == NULL)
+			sbuf->queued_send_tail = NULL;
 		pktbuf_free(buf);
+
+		buf = sbuf->queued_send;
+		if (buf == NULL)
+			return true;
 	}
+}
+
+static void pktbuf_send_event_cb(evutil_socket_t fd, short flags, void *arg)
+{
+	PktBuf *buf = arg;
+
+	pktbuf_send_func(buf, &buf->queued_dst->sbuf, fd);
 }
 
 bool pktbuf_send_queued(PktBuf *buf, PgSocket *sk)
@@ -172,11 +201,41 @@ bool pktbuf_send_queued(PktBuf *buf, PgSocket *sk)
 	if (buf->failed) {
 		pktbuf_free(buf);
 		return send_pooler_error(sk, true, NULL, false, "result prepare failed");
-	} else {
-		buf->sending = true;
-		buf->queued_dst = sk;
-		pktbuf_send_func(sk->sbuf.sock, EV_WRITE, buf);
-		return true;
+	}
+
+	buf->sending = true;
+	buf->queued_dst = sk;
+	buf->next_queued = NULL;
+
+	if (sk->sbuf.queued_send == NULL) {
+		sk->sbuf.queued_send = buf;
+		sk->sbuf.queued_send_tail = buf;
+		return pktbuf_send_func(buf, &sk->sbuf, sk->sbuf.sock);
+	}
+
+	sk->sbuf.queued_send_tail->next_queued = buf;
+	sk->sbuf.queued_send_tail = buf;
+	return true;
+}
+
+/*
+ * Cancel and release an in-flight queued packet.  sbuf_close() calls this
+ * before it closes the socket, so a connection that fails during the send
+ * cannot leak a buffer that still contains credentials.
+ */
+void pktbuf_cancel_queued(SBuf *sbuf)
+{
+	PktBuf *buf = sbuf->queued_send;
+
+	sbuf->queued_send = NULL;
+	sbuf->queued_send_tail = NULL;
+
+	while (buf != NULL) {
+		PktBuf *next = buf->next_queued;
+
+		event_del(buf->ev);
+		pktbuf_free(buf);
+		buf = next;
 	}
 }
 
@@ -224,12 +283,25 @@ static void make_room(PktBuf *buf, int len)
 
 	log_debug("make_room(%p, %d): realloc newlen=%" PRId64,
 		  buf, len, newlen);
-	ptr = realloc(buf->buf, newlen);
-	if (!ptr) {
-		buf->failed = true;
+	if (buf->sensitive) {
+		ptr = malloc(newlen);
+		if (!ptr) {
+			buf->failed = true;
+		} else {
+			memcpy(ptr, buf->buf, buf->write_pos);
+			explicit_bzero(buf->buf, buf->buf_len);
+			free(buf->buf);
+			buf->buf = ptr;
+			buf->buf_len = newlen;
+		}
 	} else {
-		buf->buf = ptr;
-		buf->buf_len = newlen;
+		ptr = realloc(buf->buf, newlen);
+		if (!ptr) {
+			buf->failed = true;
+		} else {
+			buf->buf = ptr;
+			buf->buf_len = newlen;
+		}
 	}
 }
 

@@ -22,6 +22,7 @@
 
 #include "bouncer.h"
 #include "scram.h"
+#include "oauth.h"
 #include "common/sha2.h"
 
 /*
@@ -485,11 +486,12 @@ static bool send_password(PgSocket *server, const char *enc_psw)
 	 * also sends) are tiny, so we avoid allocating a MAX_PASSWORD-sized
 	 * buffer on every server login.
 	 */
-	buf = pktbuf_dynamic(512);
+	buf = pktbuf_dynamic(strlen(enc_psw) + 64);
 	if (!buf) {
 		disconnect_server(server, false, "out of memory");
 		return false;
 	}
+	buf->sensitive = true;
 	pktbuf_write_PasswordMessage(buf, enc_psw);
 	if (buf->failed) {
 		pktbuf_free(buf);
@@ -497,6 +499,17 @@ static bool send_password(PgSocket *server, const char *enc_psw)
 		return false;
 	}
 	return pktbuf_send_queued(buf, server);
+}
+
+/*
+ * Kill waiting clients on pool login failure.  A replication connection is
+ * already linked to its client, so kill_pool_logins() would close the server
+ * through the client and the caller would close it a second time.
+ */
+static void kill_pool_logins_for_server(PgSocket *server, const char *msg)
+{
+	if (!server->replication)
+		kill_pool_logins(server->pool, NULL, msg);
 }
 
 static bool login_clear_psw(PgSocket *server)
@@ -524,7 +537,7 @@ static bool login_md5_psw(PgSocket *server, const uint8_t *salt)
 		break;
 	default:
 		slog_error(server, "cannot do MD5 authentication: wrong password type");
-		kill_pool_logins(server->pool, NULL, "server login failed: wrong password type");
+		kill_pool_logins_for_server(server, "server login failed: wrong password type");
 		return false;
 	}
 
@@ -547,13 +560,13 @@ static bool login_scram_sha_256(PgSocket *server)
 	case PASSWORD_TYPE_SCRAM_SHA_256:
 		if (!credentials->scram_passthrough_valid) {
 			slog_error(server, "cannot do SCRAM authentication: password is SCRAM secret but client authentication did not provide SCRAM keys");
-			kill_pool_logins(server->pool, NULL, "server login failed: wrong password type");
+			kill_pool_logins_for_server(server, "server login failed: wrong password type");
 			return false;
 		}
 		break;
 	default:
 		slog_error(server, "cannot do SCRAM authentication: wrong password type");
-		kill_pool_logins(server->pool, NULL, "server login failed: wrong password type");
+		kill_pool_logins_for_server(server, "server login failed: wrong password type");
 		return false;
 	}
 
@@ -646,13 +659,13 @@ static bool login_scram_sha_256_final(PgSocket *server, unsigned datalen, const 
 		goto failed;
 
 	if (!verify_server_signature(server, credentials, ServerSignature, &match)) {
-		kill_pool_logins(server->pool, NULL, "server login failed: failed to verify server signature");
+		kill_pool_logins_for_server(server, "server login failed: failed to verify server signature");
 		goto failed;
 	}
 
 	if (!match) {
 		slog_error(server, "invalid server signature");
-		kill_pool_logins(server->pool, NULL, "server login failed: invalid server signature");
+		kill_pool_logins_for_server(server, "server login failed: invalid server signature");
 		goto failed;
 	}
 
@@ -663,12 +676,175 @@ failed:
 	return false;
 }
 
+/*
+ * Sends an AuthenticationSASLInitialResponse for OAUTHBEARER.  The response
+ * can be larger than the socket buffer, so use the queued send path.
+ */
+static bool send_oauthbearer_initial_response(PgSocket *server, const char *token,
+					      size_t token_len)
+{
+	static const char prefix[] = "n,," "\x01" "auth=Bearer ";
+	const size_t prefix_len = sizeof(prefix) - 1;
+	const size_t response_len = prefix_len + token_len + 2;
+	PktBuf *buf;
+
+	buf = pktbuf_dynamic(prefix_len + token_len + 64);
+	if (!buf)
+		return false;
+	buf->sensitive = true;
+
+	pktbuf_start_packet(buf, PqMsg_SASLInitialResponse);
+	pktbuf_put_string(buf, OAUTHBEARER_NAME);
+	pktbuf_put_uint32(buf, response_len);
+	pktbuf_put_bytes(buf, prefix, prefix_len);
+	pktbuf_put_bytes(buf, token, token_len);
+	pktbuf_put_char(buf, '\x01');
+	pktbuf_put_char(buf, '\x01');
+	pktbuf_finish_packet(buf);
+
+	if (buf->failed) {
+		pktbuf_free(buf);
+		return false;
+	}
+	return pktbuf_send_queued(buf, server);
+}
+
+/*
+ * Logs the status from an RFC 7628 error object without copying the whole
+ * server response into the log.
+ */
+static void log_oauth_error_status(PgSocket *server, const uint8_t *data, unsigned datalen)
+{
+	static const char key[] = "\"status\"";
+	char status[64];
+	unsigned i;
+	size_t n = 0;
+	bool found = false;
+	bool valid = true;
+
+	for (i = 0; i + sizeof(key) - 1 <= datalen; i++) {
+		if (memcmp(data + i, key, sizeof(key) - 1) == 0) {
+			i += sizeof(key) - 1;
+			found = true;
+			break;
+		}
+	}
+
+	if (found) {
+		while (i < datalen && (data[i] == ' ' || data[i] == '\t' ||
+				       data[i] == '\r' || data[i] == '\n'))
+			i++;
+		if (i < datalen && data[i] == ':') {
+			i++;
+			while (i < datalen && (data[i] == ' ' || data[i] == '\t' ||
+					       data[i] == '\r' || data[i] == '\n'))
+				i++;
+			if (i < datalen && data[i] == '"') {
+				i++;
+				while (i < datalen && data[i] != '"' && n < sizeof(status) - 1) {
+					unsigned char c = data[i++];
+
+					if (!((c >= 'a' && c <= 'z') ||
+					      (c >= 'A' && c <= 'Z') ||
+					      (c >= '0' && c <= '9') ||
+					      c == '_' || c == '-' || c == '.')) {
+						valid = false;
+						break;
+					}
+					status[n++] = c;
+				}
+			}
+		}
+	}
+
+	if (!valid || n != sizeof("invalid_token") - 1 ||
+	    memcmp(status, "invalid_token", sizeof("invalid_token") - 1) != 0)
+		n = 0;
+
+	if (n > 0)
+		slog_error(server, "S: OAuth bearer token rejected: status \"invalid_token\"");
+	else
+		slog_error(server, "S: OAuth bearer token rejected by server");
+}
+
+/*
+ * Starts the client side of an OAUTHBEARER exchange (RFC 7628, section 3.1).
+ */
+static bool login_oauthbearer(PgSocket *server)
+{
+	PgDatabase *db = server->pool->db;
+	char errbuf[160];
+	char *token = NULL;
+	size_t token_len;
+	bool res;
+
+	if (server->server_sasl_state != SERVER_SASL_NONE) {
+		slog_error(server, "protocol error: duplicate AuthenticationSASL message from server");
+		return false;
+	}
+
+	/*
+	 * Check the transport that was actually negotiated.  A connection that
+	 * asked for TLS but fell back to plaintext must not receive a token
+	 * unless the operator explicitly allowed cleartext OAuth.
+	 */
+	if (server->sbuf.tls == NULL && !cf_server_oauth_allow_cleartext) {
+		slog_error(server, "database \"%s\" uses OAuth, but the backend connection is not encrypted; refusing to send the bearer token (set server_oauth_allow_cleartext=1 to override)", db->name);
+		kill_pool_logins_for_server(server, "server login failed: OAuth requires an encrypted backend connection");
+		return false;
+	}
+
+	token = oauth_load_token(db->oauth_token_file, errbuf, sizeof(errbuf));
+	if (token == NULL) {
+		slog_error(server, "cannot read OAuth token file \"%s\": %s", db->oauth_token_file, errbuf);
+		kill_pool_logins_for_server(server, "server login failed: OAuth token is not available");
+		return false;
+	}
+
+	token_len = strlen(token);
+	slog_debug(server, "P: send SASLInitialResponse (OAUTHBEARER)");
+	res = send_oauthbearer_initial_response(server, token, token_len);
+	oauth_clear_token(token);
+
+	if (res)
+		server->server_sasl_state = SERVER_SASL_OAUTHBEARER;
+	return res;
+}
+
+/*
+ * Handles an OAUTHBEARER error challenge (RFC 7628, section 3.2.2).  The
+ * client must answer with a single kvsep byte (section 3.2.3); the server
+ * then sends the actual error and closes the connection.
+ */
+static bool login_oauthbearer_cont(PgSocket *server, unsigned datalen, const uint8_t *data)
+{
+	bool res;
+
+	if (server->server_sasl_state != SERVER_SASL_OAUTHBEARER) {
+		slog_error(server, "protocol error: unexpected AuthenticationSASLContinue during OAuth authentication");
+		return false;
+	}
+
+	if (datalen == 0) {
+		slog_error(server, "protocol error: empty OAuth error challenge from server");
+		return false;
+	}
+
+	log_oauth_error_status(server, data, datalen);
+	slog_debug(server, "P: send SASLResponse (OAuth error acknowledgment)");
+	SEND_SASLResponseMessage(res, server, "\x01");
+	if (res)
+		server->server_sasl_state = SERVER_SASL_OAUTHBEARER_ERROR;
+	return res;
+}
+
 /* answer server authentication request */
 bool answer_authreq(PgSocket *server, PktHdr *pkt)
 {
 	uint32_t cmd;
 	const uint8_t *salt;
 	bool res = false;
+	bool oauth = server->pool->db->oauth_token_file != NULL;
 
 	/* authreq body must contain 32bit cmd */
 	if (mbuf_avail_for_read(&pkt->data) < 4)
@@ -678,14 +854,37 @@ bool answer_authreq(PgSocket *server, PktHdr *pkt)
 		return false;
 	switch (cmd) {
 	case AUTH_REQ_OK:
+		if (oauth && server->server_sasl_state == SERVER_SASL_NONE) {
+			slog_error(server, "server completed authentication without OAUTHBEARER, but database \"%s\" is configured for OAuth", server->pool->db->name);
+			kill_pool_logins_for_server(server, "server login failed: server did not use OAUTHBEARER authentication");
+			res = false;
+			break;
+		}
+		if (server->server_sasl_state == SERVER_SASL_OAUTHBEARER_ERROR) {
+			slog_error(server, "protocol error: server completed authentication after rejecting the OAuth token");
+			res = false;
+			break;
+		}
 		slog_debug(server, "S: auth ok");
 		res = true;
 		break;
 	case AUTH_REQ_PASSWORD:
+		if (oauth) {
+			slog_error(server, "server requested cleartext password authentication, but database \"%s\" is configured for OAuth; refusing to send a password", server->pool->db->name);
+			kill_pool_logins_for_server(server, "server login failed: server requested password authentication, but OAuth is configured");
+			res = false;
+			break;
+		}
 		slog_debug(server, "S: req cleartext password");
 		res = login_clear_psw(server);
 		break;
 	case AUTH_REQ_MD5:
+		if (oauth) {
+			slog_error(server, "server requested MD5 password authentication, but database \"%s\" is configured for OAuth; refusing to send a password", server->pool->db->name);
+			kill_pool_logins_for_server(server, "server login failed: server requested password authentication, but OAuth is configured");
+			res = false;
+			break;
+		}
 		slog_debug(server, "S: req md5-crypted psw");
 		if (!mbuf_get_bytes(&pkt->data, 4, &salt))
 			return false;
@@ -693,11 +892,22 @@ bool answer_authreq(PgSocket *server, PktHdr *pkt)
 		break;
 	case AUTH_REQ_SASL:
 	{
-		bool selected_mechanism = false;
+		bool saw_scram = false;
+		bool saw_oauth = false;
 
 		slog_debug(server, "S: req SASL");
 
-		do {
+		if (server->server_sasl_state != SERVER_SASL_NONE) {
+			slog_error(server, "protocol error: duplicate AuthenticationSASL message from server");
+			return false;
+		}
+
+		/*
+		 * Read the complete list.  When OAuth is configured, the list may
+		 * advertise SCRAM first and OAUTHBEARER later; OAUTHBEARER still has
+		 * to be found and selected.
+		 */
+		for (;;) {
 			const char *mech;
 
 			if (!mbuf_get_string(&pkt->data, &mech))
@@ -706,14 +916,26 @@ bool answer_authreq(PgSocket *server, PktHdr *pkt)
 				break;
 			slog_debug(server, "S: SASL advertised mechanism: %s", mech);
 			if (strcmp(mech, "SCRAM-SHA-256") == 0)
-				selected_mechanism = true;
-		} while (!selected_mechanism);
+				saw_scram = true;
+			else if (strcmp(mech, OAUTHBEARER_NAME) == 0)
+				saw_oauth = true;
+		}
 
-		if (!selected_mechanism) {
+		if (oauth) {
+			if (!saw_oauth) {
+				slog_error(server, "server does not offer the OAUTHBEARER SASL mechanism, but database \"%s\" is configured for OAuth", server->pool->db->name);
+				kill_pool_logins_for_server(server, "server login failed: server does not offer OAUTHBEARER");
+				res = false;
+			} else {
+				res = login_oauthbearer(server);
+			}
+		} else if (!saw_scram) {
 			slog_error(server, "none of the server's SASL authentication mechanisms are supported");
-			kill_pool_logins(server->pool, NULL, "server login failed: none of the server's SASL authentication mechanisms are supported");
+			kill_pool_logins_for_server(server, "server login failed: none of the server's SASL authentication mechanisms are supported");
 		} else {
 			res = login_scram_sha_256(server);
+			if (res)
+				server->server_sasl_state = SERVER_SASL_SCRAM_SHA_256;
 		}
 		break;
 	}
@@ -726,7 +948,22 @@ bool answer_authreq(PgSocket *server, PktHdr *pkt)
 		len = mbuf_avail_for_read(&pkt->data);
 		if (!mbuf_get_bytes(&pkt->data, len, &data))
 			return false;
-		res = login_scram_sha_256_cont(server, len, data);
+		switch (server->server_sasl_state) {
+		case SERVER_SASL_SCRAM_SHA_256:
+			res = login_scram_sha_256_cont(server, len, data);
+			break;
+		case SERVER_SASL_OAUTHBEARER:
+			res = login_oauthbearer_cont(server, len, data);
+			break;
+		case SERVER_SASL_OAUTHBEARER_ERROR:
+			slog_error(server, "protocol error: second AuthenticationSASLContinue after the OAuth error challenge");
+			res = false;
+			break;
+		default:
+			slog_error(server, "protocol error: AuthenticationSASLContinue without a supported prior AuthenticationSASL");
+			res = false;
+			break;
+		}
 		break;
 	}
 	case AUTH_REQ_SASL_FIN:
@@ -738,8 +975,14 @@ bool answer_authreq(PgSocket *server, PktHdr *pkt)
 		len = mbuf_avail_for_read(&pkt->data);
 		if (!mbuf_get_bytes(&pkt->data, len, &data))
 			return false;
-		res = login_scram_sha_256_final(server, len, data);
-		free_scram_state(&server->scram_state);
+		if (server->server_sasl_state == SERVER_SASL_SCRAM_SHA_256) {
+			res = login_scram_sha_256_final(server, len, data);
+			free_scram_state(&server->scram_state);
+			server->server_sasl_state = SERVER_SASL_NONE;
+		} else {
+			slog_error(server, "protocol error: unexpected AuthenticationSASLFinal from server");
+			res = false;
+		}
 		break;
 	}
 	default:

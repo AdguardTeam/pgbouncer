@@ -61,6 +61,12 @@ jobs:
           - name: no-evdns-no-openssl
             build_system: meson
             meson_args: "-Dcares=disabled -Devdns=false -Dopenssl=disabled"
+          # PostgreSQL 18 is the first release with server-side OAUTHBEARER
+          # support, so this job also runs the real backend OAuth tests.
+          - name: pg18
+            build_system: meson
+            pgversion: "18"
+            meson_args: "-Dcares=enabled"
           # LDAP/PAM each spawn a background thread whose stack valgrind reports
           # as "possibly lost", so disable them here. c-ares is event-driven (no
           # threads), so exercise it under valgrind.
@@ -82,6 +88,7 @@ jobs:
       CFLAGS_OVERRIDE: ${{ matrix.cflags }}
       ENABLE_VALGRIND: ${{ matrix.enable_valgrind }}
       DIST: ${{ matrix.dist }}
+      REQUIRE_OAUTH_VALIDATOR: ${{ matrix.pgversion == '18' && '1' || '' }}
     steps: &linux_steps
       - uses: actions/checkout@v7
       - name: Install dependencies
@@ -91,7 +98,8 @@ jobs:
           sudo apt-get -y --no-install-recommends install gnupg postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get update
-          pkgs="autoconf automake ca-certificates cpio git iptables ldap-utils libc-ares-dev libevent-dev libldap-dev libpam0g-dev libssl-dev libsystemd-dev libtool make meson ninja-build pandoc pkg-config postgresql-$PGVERSION python3 python3-pip python3-venv slapd socat sudo"
+          pkgs="autoconf automake ca-certificates cpio git iptables ldap-utils libc-ares-dev libevent-dev libkrb5-dev libldap-dev libpam0g-dev libssl-dev libsystemd-dev libtool make meson ninja-build pandoc pkg-config postgresql-$PGVERSION python3 python3-pip python3-venv slapd socat sudo"
+          if [ "$PGVERSION" -ge 18 ]; then pkgs="$pkgs postgresql-server-dev-$PGVERSION"; fi
           if [ "$ENABLE_VALGRIND" = "yes" ]; then pkgs="$pkgs valgrind"; fi
           if [ "$USE_SCAN_BUILD" = "yes" ]; then pkgs="$pkgs clang clang-tools"; fi
           # $pkgs is an intentionally word-split package list.
@@ -220,6 +228,7 @@ jobs:
       BUILD_SYSTEM: ${{ matrix.build_system }}
       MESON_ARGS: -Dcassert=true -Dsystemd=enabled -Dcares=disabled
       CONFIGURE_ARGS: --enable-cassert --with-systemd --without-cares
+      REQUIRE_OAUTH_VALIDATOR: ${{ matrix.pgversion == '18' && '1' || '' }}
     steps:
       - uses: actions/checkout@v7
       - name: Install dependencies
@@ -229,7 +238,11 @@ jobs:
           apt-get -y --no-install-recommends install gnupg postgresql-common
           /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           apt-get update
-          apt-get -y --no-install-recommends install autoconf automake ca-certificates cpio git iptables ldap-utils libc-ares-dev libevent-dev libldap-dev libpam0g-dev libssl-dev libsystemd-dev libtool make meson ninja-build pandoc pkg-config "postgresql-$PGVERSION" python3 python3-pip python3-venv slapd socat sudo
+          pkgs="autoconf automake ca-certificates cpio git iptables ldap-utils libc-ares-dev libevent-dev libkrb5-dev libldap-dev libpam0g-dev libssl-dev libsystemd-dev libtool make meson ninja-build pandoc pkg-config postgresql-$PGVERSION python3 python3-pip python3-venv slapd socat sudo"
+          if [ "$PGVERSION" -ge 18 ]; then pkgs="$pkgs postgresql-server-dev-$PGVERSION"; fi
+          # $pkgs is an intentionally word-split package list.
+          # shellcheck disable=SC2086
+          apt-get -y --no-install-recommends install $pkgs
           python3 -m venv /venv
           /venv/bin/pip install .
           # -m creates the home directory; the install step writes to $HOME, and
